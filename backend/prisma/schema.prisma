@@ -50,6 +50,12 @@ enum EvaluationStatus {
   ERROR
 }
 
+// How a project's stable identity key was derived (see Project.identityKey).
+enum ProjectIdentitySource {
+  GIT_REMOTE
+  LOCAL
+}
+
 
 model User {
   id                    String    @id @db.Uuid
@@ -68,6 +74,7 @@ model User {
   requestedTasks        Task[] @relation("TaskRequester")
   decidedApprovals      Approval[] @relation("ApprovalDecider")
   auditEntries          AuditLog[] @relation("AuditActor")
+  createdProjects       Project[] @relation("ProjectCreator")
 }
 
 
@@ -83,6 +90,7 @@ model Workspace {
   createdBy    User              @relation("WorkspaceCreator", fields: [createdById], references: [id], onDelete: Restrict)
   members      WorkspaceMember[]
   conversations Conversation[]
+  projects     Project[]
 
   @@index([createdById, updatedAt])
   @@index([updatedAt])
@@ -100,6 +108,41 @@ model WorkspaceMember {
   @@id([workspaceId, userId])
   @@index([userId, role])
   @@index([workspaceId, role])
+}
+
+// A logical project (codebase) registered in a workspace. It never stores a
+// developer's local folder path: each developer's checkout location is kept
+// in their own VS Code extension storage and linked to this row by id.
+//
+// identityKey is a stable, machine-independent identity:
+//  - GIT_REMOTE: "git:<host>/<repo path>" from the normalised, credential-free
+//    remote URL, plus "#<sub/dir>" when the project lives below the repo root
+//    (monorepos). Every clone of the same repo yields the same key.
+//  - LOCAL: "local:<uuid>" generated once for a folder without a git remote.
+// Uniqueness per workspace prevents duplicate registrations, while two
+// different repositories that happen to share a name stay distinct.
+model Project {
+  id             String                @id @default(uuid()) @db.Uuid
+  workspaceId    String                @db.Uuid
+  name           String
+  identityKey    String
+  identitySource ProjectIdentitySource
+  repositoryUrl  String?
+  ecosystem      String
+  language       String?
+  packageManager String?
+  manifestFiles  String[]
+  lockfiles      String[]
+  createdById    String                @db.Uuid
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdBy User      @relation("ProjectCreator", fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@unique([workspaceId, identityKey])
+  @@index([workspaceId, updatedAt])
+  @@index([createdById])
 }
 
 // A conversation either belongs to a workspace (shared with every member)
