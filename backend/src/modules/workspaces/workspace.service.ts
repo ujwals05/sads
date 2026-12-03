@@ -74,6 +74,7 @@ export const workspaceService = {
         role: "OWNER" as const,
         memberCount: 1,
         conversationCount: 0,
+        projectCount: 0,
       }));
   },
 

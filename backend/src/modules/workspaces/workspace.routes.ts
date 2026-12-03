@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { authenticate } from "../../middleware/authenticate.js";
 import { workspaceController } from "./workspace.controller.js";
+import { projectRouter } from "../projects/project.routes.js";
 
 export const workspaceRouter = Router();
 
@@ -20,3 +21,6 @@ workspaceRouter.patch("/:workspaceId/members/:userId", workspaceController.updat
 workspaceRouter.delete("/:workspaceId/members/:userId", workspaceController.removeMember);
 
 workspaceRouter.post("/:workspaceId/transfer-ownership", workspaceController.transferOwnership);
+
+// Projects registered in a workspace (Workspace -> many Projects).
+workspaceRouter.use("/:workspaceId/projects", projectRouter);

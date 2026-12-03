@@ -73,7 +73,7 @@ export const workspaceRepository = {
           select: { role: true },
         },
         _count: {
-          select: { members: true, conversations: true },
+          select: { members: true, conversations: true, projects: true },
         },
       },
       orderBy: { updatedAt: "desc" },
@@ -84,6 +84,7 @@ export const workspaceRepository = {
       role: members[0]?.role ?? null,
       memberCount: _count.members,
       conversationCount: _count.conversations,
+      projectCount: _count.projects,
     }));
   },
 
