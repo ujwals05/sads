@@ -1,0 +1,50 @@
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+import type { KeyValueStore } from '../project/localState';
+
+/** In-memory `vscode.Memento` stand-in. Share `data` between instances to simulate a restart. */
+export class MemoryStore implements KeyValueStore {
+  constructor(public readonly data = new Map<string, unknown>()) {}
+
+  get<T>(key: string): T | undefined {
+    // Round-trip through JSON like VS Code does, so stored objects are copies.
+    const value = this.data.get(key);
+    return value === undefined ? undefined : (JSON.parse(JSON.stringify(value)) as T);
+  }
+
+  async update(key: string, value: unknown): Promise<void> {
+    if (value === undefined) {
+      this.data.delete(key);
+    } else {
+      this.data.set(key, JSON.parse(JSON.stringify(value)));
+    }
+  }
+}
+
+/** Create a temp directory populated with `files` (relative path -> contents). */
+export async function makeTempProject(files: Record<string, string>): Promise<string> {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'sads-project-'));
+  for (const [relative, contents] of Object.entries(files)) {
+    const full = path.join(root, relative);
+    await fs.mkdir(path.dirname(full), { recursive: true });
+    await fs.writeFile(full, contents);
+  }
+  return root;
+}
+
+export async function removeTemp(dir: string): Promise<void> {
+  await fs.rm(dir, { recursive: true, force: true });
+}
+
+export function gitConfigWithRemote(url: string, name = 'origin'): string {
+  return [
+    '[core]',
+    '\trepositoryformatversion = 0',
+    `[remote "${name}"]`,
+    `\turl = ${url}`,
+    `\tfetch = +refs/heads/*:refs/remotes/${name}/*`,
+    '',
+  ].join('\n');
+}
