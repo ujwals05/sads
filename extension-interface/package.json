@@ -12,7 +12,12 @@
   "activationEvents": [
     "onCommand:sads-agent.helloWorld",
     "onCommand:sads-agent.openChat",
-    "onView:sads.chatView"
+    "onView:sads.chatView",
+    "onCommand:sads-agent.scanProject",
+    "onCommand:sads-agent.ai.setGeminiKey",
+    "onCommand:sads-agent.ai.removeGeminiKey",
+    "onCommand:sads-agent.ai.showStatus",
+    "onCommand:sads-agent.ai.testGeminiConnection"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -23,6 +28,100 @@
           "type": "string",
           "default": "http://localhost:5001",
           "description": "Base URL of the SADS backend API."
+        },
+        "sads.scanner.maxDepth": {
+          "type": "integer",
+          "default": 12,
+          "minimum": 0,
+          "maximum": 64,
+          "description": "Project scanner: deepest directory level to descend into (root = 0)."
+        },
+        "sads.scanner.maxFiles": {
+          "type": "integer",
+          "default": 5000,
+          "minimum": 1,
+          "maximum": 100000,
+          "description": "Project scanner: maximum number of files to record before the scan stops."
+        },
+        "sads.scanner.maxDirectories": {
+          "type": "integer",
+          "default": 2000,
+          "minimum": 1,
+          "maximum": 50000,
+          "description": "Project scanner: maximum number of directories to visit."
+        },
+        "sads.scanner.maxFileSizeKB": {
+          "type": "integer",
+          "default": 1024,
+          "minimum": 1,
+          "maximum": 10240,
+          "description": "Project scanner: files larger than this are listed but never read (also caps manifest parsing)."
+        },
+        "sads.scanner.respectGitignore": {
+          "type": "boolean",
+          "default": true,
+          "description": "Project scanner: skip paths ignored by the project's .gitignore files."
+        },
+        "sads.scanner.excludeDirectories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Project scanner: extra directory names to exclude (node_modules, .git, dist, build, coverage, etc. are always excluded)."
+        },
+        "sads.architecture.maxSourceFiles": {
+          "type": "integer",
+          "default": 2000,
+          "minimum": 1,
+          "maximum": 20000,
+          "description": "Architecture analysis: maximum number of JS/TS source files read and analysed."
+        },
+        "sads.architecture.maxTotalMB": {
+          "type": "integer",
+          "default": 32,
+          "minimum": 1,
+          "maximum": 256,
+          "description": "Architecture analysis: maximum total megabytes of source read per scan."
+        },
+        "sads.ai.provider": {
+          "type": "string",
+          "enum": [
+            "gemini"
+          ],
+          "enumDescriptions": [
+            "Google Gemini Developer API (bring your own API key)"
+          ],
+          "default": "gemini",
+          "description": "AI provider. API keys are never stored in settings; use \"SADS: Set Gemini API Key\" (VS Code secure storage)."
+        },
+        "sads.ai.model": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "markdownDescription": "AI: model ID used by the SADS AI Playground and connection test (for Gemini, a model ID from Google AI Studio). SADS has no default model. Set it in **SADS → AI Settings**. Never put an API key here.",
+          "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._/-]{0,159}$"
+        },
+        "sads.ai.requestTimeoutSeconds": {
+          "type": "integer",
+          "default": 120,
+          "minimum": 10,
+          "maximum": 600,
+          "description": "AI: maximum time for one AI request, including retries."
+        },
+        "sads.ai.maxOutputTokens": {
+          "type": "integer",
+          "default": 4096,
+          "minimum": 256,
+          "maximum": 32768,
+          "description": "AI: maximum number of tokens an AI response may contain."
+        },
+        "sads.ai.maxInputCharacters": {
+          "type": "integer",
+          "default": 200000,
+          "minimum": 1000,
+          "maximum": 2000000,
+          "description": "AI: requests larger than this many characters are refused before anything is sent."
         }
       }
     },
@@ -35,15 +134,15 @@
         }
       ]
     },
-  "views": {
-    "sads": [
-      {
-        "id": "sads.chatView",
-        "name": "SADS Assistant",
-        "type": "webview"
-      }
-    ]
-  },
+    "views": {
+      "sads": [
+        {
+          "id": "sads.chatView",
+          "name": "SADS Assistant",
+          "type": "webview"
+        }
+      ]
+    },
     "commands": [
       {
         "command": "sads-agent.helloWorld",
@@ -52,9 +151,36 @@
       {
         "command": "sads-agent.openChat",
         "title": "SADS: Open Assistant"
+      },
+      {
+        "command": "sads-agent.scanProject",
+        "title": "SADS: Scan Project Structure"
+      },
+      {
+        "command": "sads-agent.ai.setGeminiKey",
+        "title": "SADS: Set Gemini API Key"
+      },
+      {
+        "command": "sads-agent.ai.removeGeminiKey",
+        "title": "SADS: Remove Gemini API Key"
+      },
+      {
+        "command": "sads-agent.ai.showStatus",
+        "title": "SADS: Show AI Status"
+      },
+      {
+        "command": "sads-agent.ai.testGeminiConnection",
+        "title": "SADS: Test Gemini Connection"
       }
-    ]
-
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "sads-agent.ai.removeGeminiKey",
+          "when": "sads.ai.geminiKeyConfigured"
+        }
+      ]
+    }
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
@@ -66,17 +192,21 @@
     "test": "vscode-test"
   },
   "devDependencies": {
-    "@types/vscode": "^1.140.0",
     "@types/mocha": "^10.0.10",
     "@types/node": "24.x",
-    "typescript-eslint": "^8.61.1",
+    "@types/vscode": "^1.140.0",
+    "@vscode/test-cli": "^0.0.15",
+    "@vscode/test-electron": "^3.0.0",
     "eslint": "^10.5.0",
     "typescript": "^6.0.3",
-    "@vscode/test-cli": "^0.0.15",
-    "@vscode/test-electron": "^3.0.0"
+    "typescript-eslint": "^8.61.1"
   },
   "overrides": {
     "diff": "^8.0.4",
     "serialize-javascript": "^7.0.6"
+  },
+  "dependencies": {
+    "@google/genai": "3.9.0",
+    "zod": "4.6.7"
   }
 }

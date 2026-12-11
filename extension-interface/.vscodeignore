@@ -9,3 +9,14 @@ vsc-extension-quickstart.md
 **/*.map
 **/*.ts
 **/.vscode-test.*
+
+# Webview sources and their node_modules: only the built bundle in media/ ships.
+webview-ui/**
+# Compiled tests are not needed at runtime.
+out/test/**
+# Type declarations are not used at runtime.
+**/*.d.mts
+# Google Gen AI SDK: the extension host loads dist/node/index.cjs via require;
+# the browser build and ESM copies are never loaded.
+node_modules/@google/genai/dist/web/**
+node_modules/@google/genai/**/*.mjs
