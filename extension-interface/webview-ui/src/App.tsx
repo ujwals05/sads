@@ -6,6 +6,13 @@ import SessionList from './components/SessionList.tsx';
 import AuthScreen from './components/auth/AuthScreen.tsx';
 import WorkspaceSelector from './components/workspace/WorkspaceSelector.tsx';
 import WorkspaceModal from './components/workspace/WorkspaceModal.tsx';
+import ProjectPanel from './components/project/ProjectPanel.tsx';
+import AppNav, { type AppView } from './components/AppNav.tsx';
+import AiSettingsPanel from './components/ai/AiSettingsPanel.tsx';
+import AiPlayground from './components/ai/AiPlayground.tsx';
+import { useProjectConnection } from './hooks/useProjectConnection.ts';
+import { useAiAssistant } from './hooks/useAiAssistant.ts';
+import { initialSelection, resolveSelection } from './lib/workspaceSelection.ts';
 import type { AuthMode, AuthUser } from './types/auth.ts';
 import type {
   AssignableRole,
@@ -60,6 +67,8 @@ interface HostMessage {
   user?: AuthUser | null;
   data?: any;
   context?: { workspaceId?: string | null; conversationId?: string };
+  /** On workspace.list: the selection stored by the extension host for this user. */
+  selectedWorkspaceId?: string | null;
   error?: HostError;
 }
 
@@ -121,6 +130,10 @@ export default function App() {
   const [historyLoadingId, setHistoryLoadingId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // Top-level section, and the AI Settings / Playground state (extension-host backed).
+  const [view, setView] = useState<AppView>('chat');
+  const ai = useAiAssistant();
+
   // Refs read by the (once-registered) host message listener.
   const pending = useRef<PendingRequest | null>(null);
   const pendingPrompt = useRef<string | null>(null);
@@ -132,6 +145,8 @@ export default function App() {
   const workspacesRef = useRef<Workspace[]>([]);
   const successMessages = useRef<SuccessMessages>(new Map());
   const latestSearch = useRef<{ requestId: string; query: string } | null>(null);
+  // The host's stored selection is applied once per sign-in.
+  const hostSelectionApplied = useRef(false);
 
   useEffect(() => {
     userRef.current = user;
@@ -143,6 +158,14 @@ export default function App() {
     workspaces.find((w) => w.id === activeWorkspaceId)?.role ??
     null;
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? null;
+
+  // Local folder detection + registration for the selected workspace.
+  const projectConnection = useProjectConnection({
+    workspaceId: activeWorkspaceId,
+    workspaceName: activeWorkspace?.name,
+    enabled: Boolean(user) && workspacesReady,
+    onWorkspaceLost: () => handleWorkspaceLost(),
+  });
   const messages = activeConversationId
     ? messagesByConversation[activeConversationId] ?? []
     : [];
@@ -198,6 +221,14 @@ export default function App() {
     if (success) successMessages.current.set(requestId, success);
   }
 
+  /** The selected workspace was deleted or the user lost access: pick another. */
+  function handleWorkspaceLost() {
+    setNotice({ kind: 'error', text: 'You no longer have access to that workspace.' });
+    scopeChosenRef.current = false;
+    scopeRef.current = null;
+    loadWorkspaces();
+  }
+
   const selectScope = useCallback((workspaceId: string | null) => {
     scopeChosenRef.current = true;
     setActiveWorkspaceId(workspaceId);
@@ -207,6 +238,12 @@ export default function App() {
     cancelPending();
     setWorkspaces([]);
     setWorkspacesReady(false);
+    // Forget the scope so the next sign-in (possibly another user) restores
+    // its own stored selection instead of inheriting this one.
+    hostSelectionApplied.current = false;
+    scopeRef.current = null;
+    scopeChosenRef.current = false;
+    setActiveWorkspaceId(null);
     setActiveWorkspaceDetails(null);
     setConversations([]);
     setMessagesByConversation({});
@@ -368,6 +405,8 @@ export default function App() {
     if (!user || !workspacesReady) return;
 
     persistState({ workspaceId: activeWorkspaceId });
+    // Durable, per-user copy in the extension host (survives restarts).
+    post('workspace.select', { workspaceId: activeWorkspaceId });
     cancelPending();
     activeConversationRef.current = null;
     setActiveConversationId(null);
@@ -403,11 +442,27 @@ export default function App() {
         const list: Workspace[] = Array.isArray(message.data) ? message.data : [];
         setWorkspaces(list);
 
-        const current = scopeRef.current;
-        let next: string | null;
-        if (current && list.some((w) => w.id === current)) next = current;
-        else if (current === null && scopeChosenRef.current) next = null;
-        else next = list[0]?.id ?? null;
+        if (!hostSelectionApplied.current) {
+          hostSelectionApplied.current = true;
+          const initial = initialSelection(
+            message.selectedWorkspaceId,
+            scopeChosenRef.current ? scopeRef.current : undefined,
+          );
+          scopeRef.current = initial.current;
+          scopeChosenRef.current = initial.chosen;
+        }
+
+        const { workspaceId: next, lost } = resolveSelection(
+          list,
+          scopeRef.current,
+          scopeChosenRef.current,
+        );
+        if (lost) {
+          setNotice({
+            kind: 'error',
+            text: 'Your previously selected workspace is no longer available.',
+          });
+        }
 
         setActiveWorkspaceId(next);
         setWorkspacesReady(true);
@@ -424,10 +479,7 @@ export default function App() {
         if (!message.ok) {
           // Lost access (removed / deleted): fall back to another scope.
           if (message.error?.status === 404) {
-            setNotice({ kind: 'error', text: 'You no longer have access to that workspace.' });
-            scopeChosenRef.current = false;
-            scopeRef.current = null;
-            loadWorkspaces();
+            handleWorkspaceLost();
           } else {
             setNotice({ kind: 'error', text: message.error?.message || 'Could not load workspace.' });
           }
@@ -753,10 +805,55 @@ export default function App() {
   }
 
   const scopeLabel = activeWorkspace ? `Workspace · ${activeWorkspace.name}` : 'Personal chat';
+  const aiConnection = ai.status?.keyConfigured ? ai.status.connection.state : 'untested';
 
   return (
     <div className="sads-app">
-      <ChatHeader onNewChat={newChat} user={user} onLogout={handleLogout} />
+      <ChatHeader
+        onNewChat={() => {
+          setView('chat');
+          newChat();
+        }}
+        user={user}
+        onLogout={handleLogout}
+        onOpenSettings={() => setView('ai-settings')}
+      />
+
+      <AppNav
+        view={view}
+        onChange={setView}
+        aiIndicator={aiConnection === 'connected' ? 'ok' : aiConnection === 'failed' ? 'error' : 'idle'}
+        playgroundBusy={ai.playground.pending !== null}
+      />
+
+      {/* Panes stay mounted (hidden) so drafts and the playground session survive switching. */}
+      <div
+        className="app-view"
+        id="app-panel-playground"
+        role="tabpanel"
+        aria-labelledby="app-tab-playground"
+        hidden={view !== 'playground'}
+      >
+        <AiPlayground ai={ai} onOpenSettings={() => setView('ai-settings')} />
+      </div>
+
+      <div
+        className="app-view app-view-scroll"
+        id="app-panel-ai-settings"
+        role="tabpanel"
+        aria-labelledby="app-tab-ai-settings"
+        hidden={view !== 'ai-settings'}
+      >
+        <AiSettingsPanel ai={ai} onOpenPlayground={() => setView('playground')} />
+      </div>
+
+      <div
+        className="app-view"
+        id="app-panel-chat"
+        role="tabpanel"
+        aria-labelledby="app-tab-chat"
+        hidden={view !== 'chat'}
+      >
 
       <WorkspaceSelector
         workspaces={workspaces}
@@ -772,6 +869,25 @@ export default function App() {
           setWorkspaceModalTab(tab);
           setWorkspaceModalOpen(true);
         }}
+      />
+
+      <ProjectPanel
+        workspaceId={activeWorkspaceId}
+        workspaceName={activeWorkspace?.name}
+        context={projectConnection.context}
+        loading={projectConnection.loading}
+        action={projectConnection.action}
+        error={projectConnection.error}
+        notice={projectConnection.notice}
+        projects={projectConnection.projects}
+        projectsLoading={projectConnection.projectsLoading}
+        onRefresh={projectConnection.actions.refresh}
+        onSelectFolder={projectConnection.actions.selectFolder}
+        onRegister={projectConnection.actions.register}
+        onLink={projectConnection.actions.link}
+        onUnlink={projectConnection.actions.unlink}
+        onLoadProjects={projectConnection.actions.loadProjects}
+        onClearNotice={projectConnection.actions.clearNotice}
       />
 
       <div className="backend-connection">
@@ -809,6 +925,7 @@ export default function App() {
           />
           <PromptComposer busy={busy} onSend={sendPrompt} onCancel={cancelRequest} />
         </div>
+      </div>
       </div>
 
       <WorkspaceModal

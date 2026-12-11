@@ -6,19 +6,29 @@ interface PromptComposerProps {
   busy: boolean;
   onSend: (text: string) => void;
   onCancel: () => void;
+  /** Optional overrides (defaults keep the SADS chat wording). */
+  placeholder?: string;
+  ariaLabel?: string;
+  disclaimer?: string;
+  /** Prevents sending (e.g. AI not configured); typing is still allowed. */
+  sendDisabled?: boolean;
 }
 
 export default function PromptComposer({
   busy,
   onSend,
   onCancel,
+  placeholder = 'Describe what you want to build...',
+  ariaLabel = 'Message SADS',
+  disclaimer = 'Review proposed changes and dependency decisions before execution.',
+  sendDisabled = false,
 }: PromptComposerProps) {
   const [text, setText] = useState('');
 
   function submit() {
     const prompt = text.trim();
 
-    if (!prompt || busy) {
+    if (!prompt || busy || sendDisabled) {
       return;
     }
 
@@ -48,8 +58,8 @@ export default function PromptComposer({
               submit();
             }
           }}
-          placeholder="Describe what you want to build..."
-          aria-label="Message SADS"
+          placeholder={placeholder}
+          aria-label={ariaLabel}
           rows={3}
         />
 
@@ -72,7 +82,7 @@ export default function PromptComposer({
             <button
               type="submit"
               className="send-button"
-              disabled={!text.trim()}
+              disabled={!text.trim() || sendDisabled}
               title="Send message"
               aria-label="Send message"
             >
@@ -83,7 +93,7 @@ export default function PromptComposer({
       </form>
 
       <p className="composer-disclaimer">
-        Review proposed changes and dependency decisions before execution.
+        {disclaimer}
       </p>
     </footer>
   );

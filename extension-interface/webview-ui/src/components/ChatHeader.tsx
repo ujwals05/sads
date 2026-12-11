@@ -5,12 +5,15 @@ interface ChatHeaderProps {
   onNewChat: () => void;
   user?: AuthUser | null;
   onLogout?: () => void;
+  /** Opens AI Settings (falls back to the legacy `sads:settings` event). */
+  onOpenSettings?: () => void;
 }
 
 export default function ChatHeader({
   onNewChat,
   user,
   onLogout,
+  onOpenSettings,
 }: ChatHeaderProps) {
   return (
     <header className="chat-header">
@@ -40,10 +43,12 @@ export default function ChatHeader({
 
         <button
           className="icon-button"
-          title="Settings"
-          aria-label="Settings"
+          title="AI Settings"
+          aria-label="AI Settings"
           onClick={() =>
-            window.dispatchEvent(new CustomEvent('sads:settings'))
+            onOpenSettings
+              ? onOpenSettings()
+              : window.dispatchEvent(new CustomEvent('sads:settings'))
           }
         >
           <Settings2 size={16} />
