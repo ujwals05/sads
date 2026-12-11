@@ -9,6 +9,7 @@ import {
   type RegisteredProjectRoot,
   type ScanOptions,
 } from './scanner';
+import { analyzeArchitecture, formatArchitectureReport, type ArchitectureReport } from './architecture';
 import { detectTechnologies, formatTechnologyReport, type TechnologyReport } from './technology';
 
 export const SCAN_PROJECT_COMMAND = 'sads-agent.scanProject';
@@ -30,6 +31,16 @@ export function readScanSettings(): Omit<ScanOptions, 'cancellation'> {
   };
 }
 
+/** Architecture analysis limits from the `sads.architecture.*` settings. */
+export function readArchitectureSettings(): { maxSourceFiles?: number; maxTotalBytes?: number } {
+  const config = vscode.workspace.getConfiguration('sads.architecture');
+  const totalMB = config.get<number>('maxTotalMB');
+  return {
+    maxSourceFiles: config.get<number>('maxSourceFiles'),
+    maxTotalBytes: typeof totalMB === 'number' ? totalMB * 1024 * 1024 : undefined,
+  };
+}
+
 /**
  * Registers "SADS: Scan Project Structure". The scan runs locally with a
  * cancellable progress notification; the summary goes to the SADS output
@@ -42,12 +53,14 @@ export function registerScanProjectCommand(
 ): {
   getLastResult: () => ProjectScanResult | null;
   getLastTechnologyReport: () => TechnologyReport | null;
+  getLastArchitectureReport: () => ArchitectureReport | null;
 } {
   const output = vscode.window.createOutputChannel('SADS Project Scanner');
   context.subscriptions.push(output);
 
   let lastResult: ProjectScanResult | null = null;
   let lastTechnologies: TechnologyReport | null = null;
+  let lastArchitecture: ArchitectureReport | null = null;
   let running = false;
 
   context.subscriptions.push(
@@ -59,7 +72,7 @@ export function registerScanProjectCommand(
       running = true;
       try {
         const project = await resolveProject();
-        const { result, technologies } = await vscode.window.withProgress(
+        const { result, technologies, architecture } = await vscode.window.withProgress(
           {
             location: vscode.ProgressLocation.Notification,
             title: `SADS: Scanning ${project.folderName}…`,
@@ -70,16 +83,25 @@ export function registerScanProjectCommand(
             progress.report({ message: 'Detecting technologies…' });
             // Reuses the scan: only allow-listed manifests/lockfiles it listed are read.
             const report = await detectTechnologies(scan, { cancellation: token });
-            return { result: scan, technologies: report };
+            progress.report({ message: 'Analysing architecture…' });
+            // Reuses the scan and technology report; reads only listed JS/TS sources within limits.
+            const arch = await analyzeArchitecture(scan, report, {
+              cancellation: token,
+              limits: readArchitectureSettings(),
+            });
+            return { result: scan, technologies: report, architecture: arch };
           },
         );
         lastResult = result;
         lastTechnologies = technologies;
+        lastArchitecture = architecture;
         output.clear();
         output.appendLine(`SADS project: ${project.projectName}`);
         output.appendLine(formatScanSummary(result));
         output.appendLine('');
         output.appendLine(formatTechnologyReport(technologies));
+        output.appendLine('');
+        output.appendLine(formatArchitectureReport(architecture));
         output.show(true);
         const truncated = Object.values(result.truncated).some(Boolean);
         void vscode.window.showInformationMessage(
@@ -102,5 +124,9 @@ export function registerScanProjectCommand(
     }),
   );
 
-  return { getLastResult: () => lastResult, getLastTechnologyReport: () => lastTechnologies };
+  return {
+    getLastResult: () => lastResult,
+    getLastTechnologyReport: () => lastTechnologies,
+    getLastArchitectureReport: () => lastArchitecture,
+  };
 }
