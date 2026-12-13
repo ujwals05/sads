@@ -17,7 +17,11 @@
     "onCommand:sads-agent.ai.setGeminiKey",
     "onCommand:sads-agent.ai.removeGeminiKey",
     "onCommand:sads-agent.ai.showStatus",
-    "onCommand:sads-agent.ai.testGeminiConnection"
+    "onCommand:sads-agent.ai.testGeminiConnection",
+    "onCommand:sads-agent.understanding.testStructuredOutput",
+    "onCommand:sads-agent.understanding.previewContext",
+    "onCommand:sads-agent.understanding.run",
+    "onCommand:sads-agent.understanding.diagnoseGemini"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -83,6 +87,39 @@
           "minimum": 1,
           "maximum": 256,
           "description": "Architecture analysis: maximum total megabytes of source read per scan."
+        },
+        "sads.understanding.maxCharactersPerStage": {
+          "type": "integer",
+          "default": 80000,
+          "minimum": 5000,
+          "maximum": 1000000,
+          "description": "Project Understanding: maximum characters of source excerpts prepared for one analysis stage."
+        },
+        "sads.understanding.maxTotalCharacters": {
+          "type": "integer",
+          "default": 400000,
+          "minimum": 10000,
+          "maximum": 2000000,
+          "description": "Project Understanding: maximum characters of source excerpts per run. Limits both the excerpts prepared and the source characters actually transmitted, summed over every request (excerpts repeated across stages and retries count each time)."
+        },
+        "sads.understanding.maxCharactersPerFile": {
+          "type": "integer",
+          "default": 8000,
+          "minimum": 1000,
+          "maximum": 40000,
+          "description": "Project Understanding: maximum characters taken from one file (larger files contribute selected sections)."
+        },
+        "sads.understanding.includeTests": {
+          "type": "boolean",
+          "default": false,
+          "description": "Project Understanding: also consider test files as context."
+        },
+        "sads.understanding.maxAiRequests": {
+          "type": "integer",
+          "default": 12,
+          "minimum": 1,
+          "maximum": 50,
+          "description": "Project Understanding: maximum AI requests (including retries) per Project Understanding run."
         },
         "sads.ai.provider": {
           "type": "string",
@@ -171,6 +208,22 @@
       {
         "command": "sads-agent.ai.testGeminiConnection",
         "title": "SADS: Test Gemini Connection"
+      },
+      {
+        "command": "sads-agent.understanding.testStructuredOutput",
+        "title": "SADS: Test Gemini Structured Output (Synthetic Data)"
+      },
+      {
+        "command": "sads-agent.understanding.previewContext",
+        "title": "SADS: Preview Understanding Context"
+      },
+      {
+        "command": "sads-agent.understanding.run",
+        "title": "SADS: Run Project Understanding (Gemini)"
+      },
+      {
+        "command": "sads-agent.understanding.diagnoseGemini",
+        "title": "SADS: Diagnose Gemini Project Understanding"
       }
     ],
     "menus": {

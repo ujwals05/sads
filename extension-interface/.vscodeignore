@@ -20,3 +20,7 @@ out/test/**
 # the browser build and ESM copies are never loaded.
 node_modules/@google/genai/dist/web/**
 node_modules/@google/genai/**/*.mjs
+# Zod: the extension host loads the CommonJS build (*.cjs) via require;
+# the ESM copies and type declarations are never loaded.
+node_modules/zod/**/*.js
+node_modules/zod/**/*.d.cts

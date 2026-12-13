@@ -16,6 +16,19 @@ import type {
   WorkspaceMember,
   UserSearchResponse,
 } from './workspace/workspaceTypes';
+import { ExtensionStateStore } from './project/localState';
+import {
+  ProjectConnectionError,
+  ProjectConnectionService,
+  type OpenFolders,
+} from './project/projectConnectionService';
+import { detectProject, ProjectDetectionError } from './project/projectDetector';
+import type { Project, RegisterProjectBody } from './project/projectTypes';
+import {
+  resolveRegisteredProjectRoot,
+  type RegisteredProjectRoot,
+} from './context/scanner';
+import { isAiMessage, type AiWebviewController } from './ai/webview';
 
 interface PromptMessage {
   type: 'chat.prompt';
@@ -115,7 +128,22 @@ type WorkspaceMessage =
       workspaceId: string;
       userId: string;
     }
-  | { type: 'workspace.detectPath'; requestId: string };
+  | { type: 'workspace.detectPath'; requestId: string }
+  | { type: 'workspace.select'; requestId: string; workspaceId: string | null };
+
+type ProjectMessage =
+  | { type: 'project.context'; requestId: string; workspaceId: string }
+  | { type: 'project.selectFolder'; requestId: string; workspaceId: string; folderUri: string }
+  | { type: 'project.register'; requestId: string; workspaceId: string; folderUri: string }
+  | {
+      type: 'project.link';
+      requestId: string;
+      workspaceId: string;
+      folderUri: string;
+      projectId: string;
+    }
+  | { type: 'project.unlink'; requestId: string; workspaceId: string; folderUri: string }
+  | { type: 'project.list'; requestId: string; workspaceId: string };
 
 interface UserSearchMessage {
   type: 'user.search';
@@ -145,6 +173,7 @@ type WebviewMessage =
   | AuthMessage
   | WorkspaceMessage
   | ConversationMessage
+  | ProjectMessage
   | UserSearchMessage;
 
 const WORKSPACE_TYPES = new Set<string>([
@@ -158,6 +187,16 @@ const WORKSPACE_TYPES = new Set<string>([
   'workspace.member.updateRole',
   'workspace.transferOwnership',
   'workspace.detectPath',
+  'workspace.select',
+]);
+
+const PROJECT_TYPES = new Set<string>([
+  'project.context',
+  'project.selectFolder',
+  'project.register',
+  'project.link',
+  'project.unlink',
+  'project.list',
 ]);
 
 const CONVERSATION_TYPES = new Set<string>([
@@ -188,10 +227,37 @@ function optionalId(value: unknown, label: string): string | null {
     : requireId(value, label);
 }
 
+function requireString(value: unknown, label: string): string {
+  if (typeof value === 'string' && value.length > 0 && value.length <= 4096) {
+    return value;
+  }
+  throw new ApiClientError(`Invalid ${label}.`, 0, 'INVALID_INPUT');
+}
+
+/** Open folders the extension can read; virtual file systems are reported separately. */
+function openFolders(): OpenFolders {
+  const supported: OpenFolders['supported'] = [];
+  const unsupported: string[] = [];
+  for (const folder of vscode.workspace.workspaceFolders ?? []) {
+    if (folder.uri.scheme === 'file') {
+      supported.push({ uri: folder.uri.toString(), name: folder.name, fsPath: folder.uri.fsPath });
+    } else {
+      unsupported.push(folder.name);
+    }
+  }
+  return { supported, unsupported };
+}
+
 function toErrorPayload(error: unknown, fallbackCode: string, fallbackMessage: string) {
   const isApiError = error instanceof ApiClientError;
   return {
-    code: isApiError ? error.code ?? fallbackCode : fallbackCode,
+    code: isApiError
+      ? error.code ?? fallbackCode
+      : error instanceof ProjectConnectionError
+        ? error.code
+        : error instanceof ProjectDetectionError
+          ? 'FOLDER_UNAVAILABLE'
+          : fallbackCode,
     status: isApiError ? error.status : 0,
     message: error instanceof Error ? error.message : fallbackMessage,
   };
@@ -202,10 +268,15 @@ export class SadsViewProvider implements vscode.WebviewViewProvider {
 
   private readonly apiClient: ApiClient;
   private readonly authService: AuthService;
+  private readonly stateStore: ExtensionStateStore;
+  /** Webview of the resolved view, used to post folder-change events. */
+  private webview: vscode.Webview | null = null;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
     context: vscode.ExtensionContext,
+    /** AI Settings + Playground bridge (all AI requests run in the extension host). */
+    private readonly ai?: AiWebviewController,
   ) {
     this.apiClient = new ApiClient(() =>
       vscode.workspace
@@ -217,6 +288,94 @@ export class SadsViewProvider implements vscode.WebviewViewProvider {
       this.apiClient,
       new TokenStorage(context.secrets),
     );
+
+    this.stateStore = new ExtensionStateStore(
+      context.globalState,
+      context.workspaceState,
+    );
+
+    // Tell the webview when folders are added/removed so it re-detects.
+    context.subscriptions.push(
+      vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        void this.webview?.postMessage({ type: 'project.foldersChanged' });
+      }),
+    );
+  }
+
+  /**
+   * Project service bound to a webview so 401s trigger the shared session
+   * refresh. `null` (e.g. from a command) still refreshes but notifies no view.
+   */
+  private projectService(webview: vscode.Webview | null): ProjectConnectionService {
+    const authed = <T>(call: () => Promise<T>) => this.withAuth(webview, call);
+    return new ProjectConnectionService({
+      store: this.stateStore,
+      getFolders: openFolders,
+      detect: (folder) =>
+        detectProject(folder, {
+          getLocalIdentityKey: (root) => this.stateStore.getOrCreateLocalIdentityKey(root),
+        }),
+      api: {
+        list: async (workspaceId, identityKey) => {
+          const query = identityKey
+            ? `?${new URLSearchParams({ identityKey }).toString()}`
+            : '';
+          const res = await authed(() =>
+            this.apiClient.get<ApiEnvelope<Project[]>>(
+              `/workspaces/${workspaceId}/projects${query}`,
+            ),
+          );
+          return res.data;
+        },
+        get: async (workspaceId, projectId) => {
+          const res = await authed(() =>
+            this.apiClient.get<ApiEnvelope<Project>>(
+              `/workspaces/${workspaceId}/projects/${projectId}`,
+            ),
+          );
+          return res.data;
+        },
+        register: async (workspaceId, body: RegisterProjectBody) => {
+          const res = await authed(() =>
+            this.apiClient.post<ApiEnvelope<Project>>(
+              `/workspaces/${workspaceId}/projects`,
+              body,
+            ),
+          );
+          return res.data;
+        },
+      },
+    });
+  }
+
+  /**
+   * The local folder connected to a registered project in the workspace
+   * selected in the SADS panel. Used by the project scanner; reuses the
+   * existing connection logic without changing it.
+   */
+  public async resolveRegisteredProject(): Promise<RegisteredProjectRoot> {
+    const userId = this.requireUserId();
+    const workspaceId = this.stateStore.getSelectedWorkspace(userId);
+    if (typeof workspaceId !== 'string') {
+      throw new ApiClientError(
+        'Select a SADS workspace in the SADS panel first.',
+        0,
+        'NO_WORKSPACE_SELECTED',
+      );
+    }
+    const context = await this.projectService(this.webview).getContext(
+      userId,
+      requireId(workspaceId, 'workspace ID'),
+    );
+    return resolveRegisteredProjectRoot(context);
+  }
+
+  private requireUserId(): string {
+    const userId = this.authService.getState().user?.id;
+    if (!userId) {
+      throw new ApiClientError('Please sign in to SADS.', 401, 'UNAUTHENTICATED');
+    }
+    return userId;
   }
 
   public resolveWebviewView(
@@ -235,8 +394,16 @@ export class SadsViewProvider implements vscode.WebviewViewProvider {
       ],
     };
 
+    this.webview = webview;
+
+    // Per-view AI session: aborts in-flight AI requests when the view goes away.
+    const aiSession = this.ai?.createSession((message) => webview.postMessage(message));
+
     webviewView.onDidDispose(() => {
-      // No persistent resources are created in this starter.
+      aiSession?.dispose();
+      if (this.webview === webview) {
+        this.webview = null;
+      }
     });
 
     void this.loadHtml(webview).then(
@@ -263,6 +430,12 @@ export class SadsViewProvider implements vscode.WebviewViewProvider {
     webview.onDidReceiveMessage(
       async (message: WebviewMessage) => {
         if (!message || typeof message.type !== 'string') {
+          return;
+        }
+
+        // 0. AI Settings and Playground (keys are only ever received, never sent back).
+        if (isAiMessage(message)) {
+          await aiSession?.handle(message);
           return;
         }
 
@@ -327,6 +500,12 @@ export class SadsViewProvider implements vscode.WebviewViewProvider {
         // 3. Workspace operations
         if (WORKSPACE_TYPES.has(message.type)) {
           await this.handleWorkspaceMessage(webview, message as WorkspaceMessage);
+          return;
+        }
+
+        // 3b. Local project detection and registration
+        if (PROJECT_TYPES.has(message.type)) {
+          await this.handleProjectMessage(webview, message as ProjectMessage);
           return;
         }
 
@@ -418,7 +597,7 @@ export class SadsViewProvider implements vscode.WebviewViewProvider {
    * longer valid either, tell the webview the session ended.
    */
   private async withAuth<T>(
-    webview: vscode.Webview,
+    webview: vscode.Webview | null,
     call: () => Promise<T>,
   ): Promise<T> {
     try {
@@ -435,7 +614,7 @@ export class SadsViewProvider implements vscode.WebviewViewProvider {
       const user = await this.authService.restoreSession();
 
       if (!user) {
-        await webview.postMessage({
+        await webview?.postMessage({
           type: 'auth.result',
           operation: 'auth.expired',
           requestId: '',
@@ -527,9 +706,14 @@ export class SadsViewProvider implements vscode.WebviewViewProvider {
 
       switch (message.type) {
         case 'workspace.detectPath': {
-          const detectedPath =
-            vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
-          data = { path: detectedPath };
+          // Only a suggestion for the "root path" field: prefer the folder
+          // chosen for the project panel, then a single open folder.
+          const { supported } = openFolders();
+          const chosen = this.stateStore.getSelectedFolder();
+          const folder =
+            supported.find((f) => f.uri === chosen) ??
+            (supported.length === 1 ? supported[0] : undefined);
+          data = { path: folder?.fsPath ?? '' };
           break;
         }
 
@@ -538,6 +722,26 @@ export class SadsViewProvider implements vscode.WebviewViewProvider {
             this.apiClient.get<ApiEnvelope<Workspace[]>>('/workspaces'),
           );
           data = res.data;
+          // Restored selection (per user; survives VS Code restarts). The
+          // webview validates it against the list it just received.
+          const userId = this.authService.getState().user?.id;
+          await webview.postMessage({
+            type: 'workspace.result',
+            operation: message.type,
+            requestId: message.requestId,
+            ok: true,
+            data,
+            selectedWorkspaceId: userId
+              ? this.stateStore.getSelectedWorkspace(userId)
+              : undefined,
+          });
+          return;
+        }
+
+        case 'workspace.select': {
+          const workspaceId = optionalId(message.workspaceId, 'workspace ID');
+          await this.stateStore.setSelectedWorkspace(this.requireUserId(), workspaceId);
+          data = { workspaceId };
           break;
         }
 
@@ -653,6 +857,85 @@ export class SadsViewProvider implements vscode.WebviewViewProvider {
         requestId: message.requestId,
         ok: false,
         error: toErrorPayload(error, 'WORKSPACE_ERROR', 'Workspace operation failed.'),
+      });
+    }
+  }
+
+  private async handleProjectMessage(
+    webview: vscode.Webview,
+    message: ProjectMessage,
+  ): Promise<void> {
+    // Echo the workspace so the webview can drop responses for a workspace
+    // the user has since switched away from.
+    const context = { workspaceId: message.workspaceId };
+
+    try {
+      const userId = this.requireUserId();
+      // The backend re-checks membership for every call; this only guards
+      // the URL path.
+      const workspaceId = requireId(message.workspaceId, 'workspace ID');
+      const service = this.projectService(webview);
+      let data: unknown = null;
+
+      switch (message.type) {
+        case 'project.context':
+          data = await service.getContext(userId, workspaceId);
+          break;
+
+        case 'project.selectFolder':
+          data = await service.selectFolder(
+            userId,
+            workspaceId,
+            requireString(message.folderUri, 'folder'),
+          );
+          break;
+
+        case 'project.register':
+          data = await service.register(
+            userId,
+            workspaceId,
+            requireString(message.folderUri, 'folder'),
+          );
+          break;
+
+        case 'project.link':
+          data = await service.link(
+            userId,
+            workspaceId,
+            requireString(message.folderUri, 'folder'),
+            requireId(message.projectId, 'project ID'),
+          );
+          break;
+
+        case 'project.unlink':
+          data = await service.unlink(
+            userId,
+            workspaceId,
+            requireString(message.folderUri, 'folder'),
+          );
+          break;
+
+        case 'project.list':
+          data = await service.listProjects(workspaceId);
+          break;
+      }
+
+      await webview.postMessage({
+        type: 'project.result',
+        operation: message.type,
+        requestId: message.requestId,
+        ok: true,
+        context,
+        data,
+      });
+    } catch (error: unknown) {
+      await webview.postMessage({
+        type: 'project.result',
+        operation: message.type,
+        requestId: message.requestId,
+        ok: false,
+        context,
+        error: toErrorPayload(error, 'PROJECT_ERROR', 'Project operation failed.'),
       });
     }
   }
